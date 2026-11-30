@@ -42,13 +42,24 @@ async function oauthExchange(body){
 }
 async function api(path, body){
   const token = await freshToken();
-  return fetch("https://api.github.com"+path, { method:body?"POST":"GET", body:body?JSON.stringify(body):undefined, headers:{ "Authorization":"Bearer "+token, "Accept":"application/vnd.github+json", "X-GitHub-Api-Version":"2022-11-28" }, cache:"no-store" })
-  .then(async r=>{
+  const request = async () => {
+    const headers={ "Authorization":"Bearer "+token, "Accept":"application/vnd.github+json", "X-GitHub-Api-Version":"2022-11-28" };
+    if(body) headers["Content-Type"]="application/json";
+    const r=await fetch("https://api.github.com"+path, { method:body?"POST":"GET", body:body?JSON.stringify(body):undefined, headers, cache:"no-store" });
     if(r.status===401) throw new Error("GitHub didn’t accept that token (401). Sign in again.");
     if(r.status===403){ const b=await r.text(); throw new Error("GitHub said no (403). "+(b.includes("rate")?"You’ve hit the rate limit. Give it a minute.":"Your token may be missing the repo scope.")); }
-    if(!r.ok) throw new Error("GitHub returned "+r.status+".");
-    return r.json();
-  });
+    if(!r.ok) throw Object.assign(new Error("GitHub returned "+r.status+"."), {status:r.status});
+    try{ return await r.json(); }
+    catch(e){
+      if(e instanceof SyntaxError) throw new SyntaxError("GitHub returned an incomplete response. Try again.", {cause:e});
+      throw e;
+    }
+  };
+  try{ return await request(); }
+  catch(e){
+    if(path==="/graphql" && (e instanceof TypeError || e instanceof SyntaxError || e.status>=500)) return request();
+    throw e;
+  }
 }
 function normChecks(runs, statuses){
   const out=[];
@@ -68,8 +79,10 @@ function normChecks(runs, statuses){
 function rollup(checks){ if(!checks.length) return "none";
   if(checks.some(c=>c.status==="fail")) return "fail"; if(checks.some(c=>c.status==="running")) return "running";
   if(checks.some(c=>c.status==="pass")) return "pass"; return "none"; }
-// One GraphQL search returns each PR with its CI, instead of 3 REST calls per PR.
-const PR_QUERY=`query($q:String!){ search(query:$q, type:ISSUE, first:100){ nodes{ ... on PullRequest{
+// Batch PRs with their CI so a single search is less likely to time out.
+const PR_QUERY=`query($q:String!, $cursor:String){ search(query:$q, type:ISSUE, first:20, after:$cursor){
+  pageInfo{ hasNextPage endCursor }
+  nodes{ ... on PullRequest{
   number title url state isDraft additions deletions createdAt updatedAt closedAt headRefName
   repository{nameWithOwner} comments{totalCount} reviewRequests{totalCount} reviewDecision
   latestOpinionatedReviews(first:20){ nodes{ state } }
@@ -77,9 +90,17 @@ const PR_QUERY=`query($q:String!){ search(query:$q, type:ISSUE, first:100){ node
     ... on CheckRun{ name status conclusion detailsUrl checkSuite{ app{ name } } }
     ... on StatusContext{ context state targetUrl } } } } } } } } } } }`;
 async function searchPRs(q){
-  const j=await api("/graphql", {query:PR_QUERY, variables:{q}});
-  if(j.errors) throw new Error("GitHub returned an error: "+j.errors.map(e=>e.message).join("; "));
-  return j.data.search.nodes;
+  const prs=[];
+  let cursor=null;
+  for(let page=0; page<5; page++){
+    const j=await api("/graphql", {query:PR_QUERY, variables:{q,cursor}});
+    if(j.errors) throw new Error("GitHub returned an error: "+j.errors.map(e=>e.message).join("; "));
+    const {nodes, pageInfo}=j.data.search;
+    prs.push(...nodes);
+    if(!pageInfo.hasNextPage) break;
+    cursor=pageInfo.endCursor;
+  }
+  return prs;
 }
 function toPR(n){
   const c=n.commits.nodes[0], ctx=(c&&c.commit.statusCheckRollup&&c.commit.statusCheckRollup.contexts.nodes)||[];
@@ -188,6 +209,7 @@ function updateCounts(shown){
 
 /* ---------- landing ---------- */
 function showLanding(errMsg){
+  $("refreshStatus").textContent="";
   document.body.classList.remove("app");
   $("brandBox").classList.remove("hide"); $("brandAvatar").classList.add("hide");
   $("brandName").innerHTML="pr&middot;dashboard"; $("brandSub").textContent="the PRs you're working on, with their CI";
@@ -316,12 +338,24 @@ async function load(){
   if(!ME){ const cached=get(LS.me,""); if(cached){ try{ applyIdentity(JSON.parse(cached)); }catch(e){} } }
   const btn=$("refresh"); btn.disabled=true; btn.innerHTML='<span class="spin">↻</span> Refreshing…';
   // Paint the last result instantly; GitHub search takes seconds.
-  if(!DB){ try{ DB=JSON.parse(get(LS.db,"")); render(); }catch(e){ $("main").innerHTML=""; studyShow("Rounding up your pull requests"); } }
-  try{ DB=await collect(); render(); studyHide(DB.prs.length); try{ localStorage.setItem(LS.db, JSON.stringify(DB)); }catch(e){} }
+  if(!DB){
+    try{
+      const cached=JSON.parse(get(LS.db,"null"));
+      if(Array.isArray(cached?.prs)){ DB=cached; render(); }
+    }catch(e){ DB=null; }
+    if(!DB){ $("main").innerHTML=""; studyShow("Rounding up your pull requests"); }
+  }
+  try{ DB=await collect(); render(); $("refreshStatus").textContent=""; studyHide(DB.prs.length); try{ localStorage.setItem(LS.db, JSON.stringify(DB)); }catch(e){} }
   catch(e){
     studyHide();
-    $("main").innerHTML='<div class="connect settings-panel"><span class="kicker">Couldn’t load</span><p class="err">'+esc(String(e.message||e))+'</p><div class="row" style="margin-top:6px"><button class="btn primary" id="retry">Try again</button><button class="btn" id="fix">Open settings</button></div></div>';
-    const r=$("retry"), f=$("fix"); if(r) r.onclick=load; if(f) f.onclick=showSettings;
+    const message=String(e.message||e);
+    if(DB){
+      $("refreshStatus").textContent="Couldn’t refresh. Showing PRs from the last successful refresh. "+message;
+    }else{
+      $("refreshStatus").textContent="";
+      $("main").innerHTML='<div class="connect settings-panel"><span class="kicker">Couldn’t load</span><p class="err">'+esc(message)+'</p><div class="row" style="margin-top:6px"><button class="btn primary" id="retry">Try again</button><button class="btn" id="fix">Open settings</button></div></div>';
+      $("retry").onclick=load; $("fix").onclick=showSettings;
+    }
   }
   finally{ btn.disabled=false; btn.innerHTML="↻ Refresh"; }
 }
