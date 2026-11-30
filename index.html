@@ -330,6 +330,8 @@
 
   main { max-width:1400px; padding:18px 20px 64px; }
   body.app main { padding-top:28px; }
+  #refreshStatus { max-width:1400px; margin:0 auto; padding:12px 20px 0; color:var(--fail); font-size:13px; }
+  #refreshStatus:empty { position:absolute; padding:0; }
   .empty { color:var(--muted); padding:72px 20px; font-family:var(--mono); font-size:12px; }
 
   .stats {
@@ -752,6 +754,7 @@
     <span class="counts" id="counts"></span>
   </div>
 </header>
+<div id="refreshStatus" role="status"></div>
 <main id="main"></main>
 
 <script src="app.js"></script>
